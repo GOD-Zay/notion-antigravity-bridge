@@ -29,6 +29,10 @@ console.error = (...args) => { origErr(...args); writeLogFile('[ERR] ', args); }
 // Reuse battle-tested Antigravity CDP controller from antigravity-telegram-suite
 const SUITE_DIR = path.join(__dirname, '..', 'antigravity-telegram-suite');
 const dotenv = require(path.join(SUITE_DIR, 'node_modules', 'dotenv'));
+// FeatureHub injects empty params as empty env vars; drop them so .env values can apply
+for (const k of ['NOTION_TOKEN', 'NOTION_PAGE_ID', 'NOTE_TITLE']) {
+    if (process.env[k] !== undefined && process.env[k].trim() === '') delete process.env[k];
+}
 // Load local .env first (without overriding FeatureHub env params), then suite .env
 dotenv.config({ path: path.join(__dirname, '.env'), override: false });
 dotenv.config({ path: path.join(SUITE_DIR, '.env'), override: false });
