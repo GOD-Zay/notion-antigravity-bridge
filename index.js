@@ -124,6 +124,15 @@ function extractTriggeredQuestion(rawText) {
     const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() || '';
 
     let segment = text;
+    let dividerCount = 0;
+    let searchPos = 0;
+    while (true) {
+        const found = text.indexOf(config.endDivider, searchPos);
+        if (found === -1) break;
+        dividerCount++;
+        searchPos = found + config.endDivider.length;
+    }
+
     const endIdx = text.lastIndexOf(config.endDivider);
     if (endIdx !== -1) {
         segment = text.slice(endIdx + config.endDivider.length);
@@ -150,7 +159,8 @@ function extractTriggeredQuestion(rawText) {
     const question = trimmed.slice(0, -config.triggerSuffix.length).trim();
     if (!question) return null;
 
-    return { question, segmentHash: sha256(trimmed) };
+    // Include dividerCount in hash so identical commands (e.g. /list== twice) still trigger after a new reply
+    return { question, segmentHash: sha256(`${dividerCount}::${trimmed}`) };
 }
 
 async function fetchFlatThreads(port) {

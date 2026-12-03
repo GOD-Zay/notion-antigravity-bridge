@@ -133,14 +133,18 @@ function Find-NotionPage {
         if ($pageContent.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
             $text = $tp.DocumentRange.GetText(-1)
         } else {
-            # Collect leaf text/edit nodes inside notion-page-content
+            # Collect leaf text/edit nodes inside notion-page-content (avoid Edit+child Text duplication)
             $parts = New-Object System.Collections.Generic.List[string]
             $subEls = $pageContent.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond)
+            $lastAdded = ''
             foreach ($sub in $subEls) {
                 $ct = $sub.Current.ControlType.ProgrammaticName
                 if ($ct -eq 'ControlType.Text' -or $ct -eq 'ControlType.Edit') {
                     $t = (Get-ElementText -el $sub)
-                    if ($t) { $parts.Add($t) }
+                    if ($t -and $t -ne $lastAdded) {
+                        $parts.Add($t)
+                        $lastAdded = $t
+                    }
                 }
             }
             $text = ($parts -join "`n")
