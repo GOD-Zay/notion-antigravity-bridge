@@ -145,9 +145,76 @@ async function appendTextToPage(token, pageId, text) {
     return { ok: true, blockCount: blocks.length };
 }
 
+async function uploadImageBuffer(token, buffer, filename = 'screenshot.jpg', contentType = 'image/jpeg') {
+    // Step 1: Create a Notion direct file upload object
+    const created = await notionRequest(token, 'POST', '/file_uploads', {
+        mode: 'single_part',
+        filename,
+        content_type: contentType,
+    });
+    const uploadId = created.id;
+    if (!uploadId) {
+        throw new Error('Notion file_uploads 创建失败，未返回 upload id');
+    }
+
+    // Step 2: Send binary file bytes via multipart/form-data (Node built-in FormData + Blob)
+    const form = new FormData();
+    form.append('file', new Blob([buffer], { type: contentType }), filename);
+
+    const sendRes = await fetch(`${NOTION_API_BASE}/file_uploads/${uploadId}/send`, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Notion-Version': NOTION_VERSION,
+        },
+        body: form,
+    });
+    const sendData = await sendRes.json().catch(() => ({}));
+    if (!sendRes.ok) {
+        const msg = sendData.message || `HTTP ${sendRes.status}`;
+        throw new Error(`Notion 文件上传失败 (${sendRes.status}): ${msg}`);
+    }
+    return uploadId;
+}
+
+async function appendImageReplyToPage(token, pageId, buffer, filename, startDivider, endDivider, caption = '') {
+    const uploadId = await uploadImageBuffer(token, buffer, filename, 'image/jpeg');
+    const blocks = [
+        {
+            object: 'block',
+            type: 'paragraph',
+            paragraph: {
+                rich_text: [{ type: 'text', text: { content: startDivider } }],
+            },
+        },
+        {
+            object: 'block',
+            type: 'image',
+            image: {
+                type: 'file_upload',
+                file_upload: { id: uploadId },
+                ...(caption ? { caption: [{ type: 'text', text: { content: caption } }] } : {}),
+            },
+        },
+        {
+            object: 'block',
+            type: 'paragraph',
+            paragraph: {
+                rich_text: [{ type: 'text', text: { content: endDivider } }],
+            },
+        },
+    ];
+    await notionRequest(token, 'PATCH', `/blocks/${pageId}/children`, {
+        children: blocks,
+    });
+    return { ok: true, uploadId };
+}
+
 module.exports = {
     normalizePageId,
     findPageIdByTitle,
     readPageBlocks,
     appendTextToPage,
+    uploadImageBuffer,
+    appendImageReplyToPage,
 };

@@ -8,6 +8,7 @@ const {
     findPageIdByTitle,
     readPageBlocks,
     appendTextToPage,
+    appendImageReplyToPage,
 } = require('./notion_api');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -58,6 +59,7 @@ const {
     sendViaCDP,
     waitForAgentResponse,
     getFullLatestResponse,
+    captureFullIDEScreenshot,
     listAgentThreads,
     switchAgentThread,
     triggerNewChat,
@@ -237,9 +239,89 @@ async function fetchFlatThreads(port) {
     return flat;
 }
 
+async function captureFullDesktopScreen() {
+    const tmpPath = path.join(os.tmpdir(), `notion_screen_${Date.now()}.jpg`);
+    const escapedPath = tmpPath.replace(/'/g, "''");
+    const psScript = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public class DpiHelper {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+[DpiHelper]::SetProcessDPIAware() | Out-Null
+$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bmp.Size)
+$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg)
+$g.Dispose()
+$bmp.Dispose()
+`;
+    try {
+        await new Promise((resolve, reject) => {
+            execFile(
+                'powershell.exe',
+                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+                { timeout: 15000 },
+                (err, _stdout, stderr) => {
+                    if (err) reject(new Error((stderr || err.message).trim()));
+                    else resolve();
+                }
+            );
+        });
+        return fs.readFileSync(tmpPath);
+    } finally {
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+    }
+}
+
+async function appendImageToNotion(buffer, filename, caption = '') {
+    if (!USE_API_MODE) {
+        throw new Error('截图上传仅支持 Notion 官方 API 纯后台模式（请先配置 NOTION_TOKEN）');
+    }
+    const pageId = await ensureApiPageId();
+    if (!pageId) {
+        return { ok: false, reason: 'api_page_not_found' };
+    }
+    return appendImageReplyToPage(
+        NOTION_TOKEN,
+        pageId,
+        buffer,
+        filename,
+        config.startDivider,
+        config.endDivider,
+        caption
+    );
+}
+
 async function handleBridgeCommand(question) {
     const port = config.cdpPort;
     const cmd = question.trim();
+
+    if (/^\/screen$/i.test(cmd)) {
+        console.log(`[${nowStr()}] -> 正在截取电脑全屏...`);
+        const buffer = await captureFullDesktopScreen();
+        return {
+            type: 'image',
+            buffer,
+            filename: `desktop_${Date.now()}.jpg`,
+            caption: `🖥️ 电脑全屏截图 (${nowStr()})`,
+        };
+    }
+
+    if (/^\/screenshot$/i.test(cmd)) {
+        console.log(`[${nowStr()}] -> 正在截取 Antigravity 页面 (CDP ${port})...`);
+        const buffer = await captureFullIDEScreenshot(port);
+        return {
+            type: 'image',
+            buffer,
+            filename: `antigravity_${Date.now()}.jpg`,
+            caption: `📸 Antigravity 页面截图 (${nowStr()})`,
+        };
+    }
 
     if (/^\/list(\s+.*)?$/i.test(cmd)) {
         const keyword = cmd.replace(/^\/list/i, '').trim().toLowerCase();
@@ -407,17 +489,29 @@ async function pollOnce() {
         state.lastProcessedHash = match.segmentHash;
         saveState(state);
 
-        let formatted;
+        let replyResult;
         try {
-            const answer = await askAntigravity(match.question);
-            console.log(`[${nowStr()}] ✓ 收到 Antigravity 回答（${answer.length} 字），正在写回 Notion 页面...`);
-            formatted = formatReply(answer);
+            replyResult = await askAntigravity(match.question);
         } catch (err) {
             console.error(`[${nowStr()}] ✗ 调用 Antigravity 失败:`, err.message);
-            formatted = formatReply(`❌ 执行出错：${err.message}`);
+            replyResult = `❌ 执行出错：${err.message}`;
         }
 
-        const writeRes = await appendToNotionNote(formatted);
+        let writeRes;
+        if (replyResult && typeof replyResult === 'object' && replyResult.type === 'image') {
+            console.log(`[${nowStr()}] ✓ 截图完成（${Math.round(replyResult.buffer.length / 1024)} KB），正在上传并写入 Notion 页面...`);
+            try {
+                writeRes = await appendImageToNotion(replyResult.buffer, replyResult.filename, replyResult.caption);
+            } catch (err) {
+                console.error(`[${nowStr()}] ✗ 上传截图到 Notion 失败:`, err.message);
+                writeRes = await appendToNotionNote(formatReply(`❌ 截图上传失败：${err.message}`));
+            }
+        } else {
+            const answerText = typeof replyResult === 'string' ? replyResult : String(replyResult || '');
+            console.log(`[${nowStr()}] ✓ 收到 Antigravity 回答（${answerText.length} 字），正在写回 Notion 页面...`);
+            writeRes = await appendToNotionNote(formatReply(answerText));
+        }
+
         if (writeRes && writeRes.ok) {
             console.log(`[${nowStr()}] ✓ 已成功写入 Notion「${res.docName || config.noteTitle}」并加上分割线！继续纯后台监听...\n`);
         } else {
