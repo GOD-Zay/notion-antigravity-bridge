@@ -1,0 +1,372 @@
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+
+const CONFIG_PATH = path.join(__dirname, 'config.json');
+const STATE_PATH = path.join(__dirname, 'state.json');
+const LOG_PATH = path.join(__dirname, 'bridge.log');
+const UIA_SCRIPT = path.join(__dirname, 'notion_uia.ps1');
+
+const origLog = console.log.bind(console);
+const origErr = console.error.bind(console);
+function writeLogFile(prefix, args) {
+    try {
+        const line = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+        fs.appendFileSync(LOG_PATH, `${prefix}${line}\n`, 'utf8');
+    } catch (_) {}
+}
+console.log = (...args) => { origLog(...args); writeLogFile('', args); };
+console.error = (...args) => { origErr(...args); writeLogFile('[ERR] ', args); };
+
+const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+if (process.env.NOTE_TITLE) config.noteTitle = process.env.NOTE_TITLE.trim();
+if (process.env.TRIGGER_SUFFIX) config.triggerSuffix = process.env.TRIGGER_SUFFIX;
+if (process.env.POLL_INTERVAL_MS) config.pollIntervalMs = parseInt(process.env.POLL_INTERVAL_MS, 10) || config.pollIntervalMs;
+if (process.env.CDP_PORT) config.cdpPort = parseInt(process.env.CDP_PORT, 10) || config.cdpPort;
+
+// Reuse battle-tested Antigravity CDP controller from antigravity-telegram-suite
+const SUITE_DIR = path.join(__dirname, '..', 'antigravity-telegram-suite');
+require(path.join(SUITE_DIR, 'node_modules', 'dotenv')).config({
+    path: path.join(SUITE_DIR, '.env'),
+    override: false,
+});
+const { loadLocale } = require(path.join(SUITE_DIR, 'src', 'i18n'));
+loadLocale('zh');
+const {
+    snapshotChatState,
+    sendViaCDP,
+    waitForAgentResponse,
+    getFullLatestResponse,
+    listAgentThreads,
+    switchAgentThread,
+    triggerNewChat,
+    getActiveThreadId,
+} = require(path.join(SUITE_DIR, 'src', 'cdp_controller'));
+
+function nowStr() {
+    return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function loadState() {
+    try {
+        if (fs.existsSync(STATE_PATH)) {
+            return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+        }
+    } catch (_) {}
+    return { lastProcessedHash: null };
+}
+
+function saveState(state) {
+    try {
+        fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
+    } catch (e) {
+        console.error(`[${nowStr()}] 保存状态失败:`, e.message);
+    }
+}
+
+function sha256(str) {
+    return crypto.createHash('sha256').update(str, 'utf8').digest('hex');
+}
+
+function cleanNotionText(raw) {
+    if (!raw) return '';
+    return raw
+        .replace(/[\uFEFF\uFFFC]/g, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n');
+}
+
+function runUia(args) {
+    return new Promise((resolve, reject) => {
+        execFile(
+            'powershell.exe',
+            ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', UIA_SCRIPT, ...args],
+            { timeout: 15000, maxBuffer: 5 * 1024 * 1024 },
+            (err, stdout, stderr) => {
+                const out = (stdout || '').trim();
+                if (out) {
+                    try {
+                        return resolve(JSON.parse(out));
+                    } catch (_) {}
+                }
+                if (err) {
+                    return reject(new Error((stderr || out || err.message).trim()));
+                }
+                reject(new Error(`Unexpected UIA output: ${out}`));
+            }
+        );
+    });
+}
+
+async function readNotionNote() {
+    return runUia(['-Action', 'read', '-NoteTitle', config.noteTitle]);
+}
+
+async function appendToNotionNote(text) {
+    const tmpFile = path.join(os.tmpdir(), `notion_reply_${Date.now()}.txt`);
+    fs.writeFileSync(tmpFile, text, 'utf8');
+    try {
+        return await runUia(['-Action', 'append', '-NoteTitle', config.noteTitle, '-TextFile', tmpFile]);
+    } finally {
+        try { fs.unlinkSync(tmpFile); } catch (_) {}
+    }
+}
+
+/**
+ * Extract the newest user prompt from the Notion page text.
+ * Only triggers if the text after the last endDivider (or note title) ends with triggerSuffix ("==").
+ */
+function extractTriggeredQuestion(rawText) {
+    const text = cleanNotionText(rawText);
+    const lines = text.split('\n');
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() || '';
+
+    let segment = text;
+    const endIdx = text.lastIndexOf(config.endDivider);
+    if (endIdx !== -1) {
+        segment = text.slice(endIdx + config.endDivider.length);
+    } else if (firstNonEmpty === config.noteTitle) {
+        const titlePos = text.indexOf(config.noteTitle);
+        segment = text.slice(titlePos + config.noteTitle.length);
+    }
+
+    // Strip Notion empty-page placeholder hints if present
+    const cleanedLines = segment
+        .split('\n')
+        .filter((line) => {
+            const t = line.trim();
+            return t !== '按 / 插入区块' && t !== '开始使用' && t !== '开始转录' && t !== '万事问 AI' && t !== '数据库' && t !== '表单' && t !== '模板';
+        });
+
+    const trimmed = cleanedLines.join('\n').trim();
+    if (!trimmed) return null;
+
+    if (!trimmed.endsWith(config.triggerSuffix)) {
+        return null;
+    }
+
+    const question = trimmed.slice(0, -config.triggerSuffix.length).trim();
+    if (!question) return null;
+
+    return { question, segmentHash: sha256(trimmed) };
+}
+
+async function fetchFlatThreads(port) {
+    const workspaces = await listAgentThreads(port);
+    const flat = [];
+    for (const ws of workspaces || []) {
+        for (const th of ws.threads || []) {
+            flat.push({
+                workspace: ws.workspace || 'Default',
+                name: th.name || 'Untitled Conversation',
+                threadId: th.threadId || null,
+                time: th.time || '',
+                pinned: !!th.pinned,
+                updatedAt: th.updatedAt || 0,
+            });
+        }
+    }
+    flat.sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
+    return flat;
+}
+
+async function handleBridgeCommand(question) {
+    const port = config.cdpPort;
+    const cmd = question.trim();
+
+    if (/^\/list(\s+.*)?$/i.test(cmd)) {
+        const keyword = cmd.replace(/^\/list/i, '').trim().toLowerCase();
+        const all = await fetchFlatThreads(port);
+        const activeId = await getActiveThreadId(port).catch(() => null);
+        const filtered = keyword
+            ? all.filter((th) => th.name.toLowerCase().includes(keyword) || th.workspace.toLowerCase().includes(keyword))
+            : all;
+        const shown = filtered.slice(0, 15);
+
+        state.lastListedThreads = shown;
+        saveState(state);
+
+        if (shown.length === 0) {
+            return keyword ? `未找到包含「${keyword}」的对话。` : '未获取到 Antigravity 对话列表（请确认 Antigravity 已开启远程模式 9333 端口）。';
+        }
+
+        const lines = ['📋 Antigravity 对话列表（回复 /use 编号== 切换）：'];
+        shown.forEach((th, idx) => {
+            const isActive = activeId && th.threadId === activeId;
+            const flags = [th.pinned ? '📌' : '', isActive ? '👉[当前]' : ''].filter(Boolean).join('');
+            const timeStr = th.time ? ` (${th.time})` : '';
+            const wsStr = th.workspace && th.workspace !== 'Default' ? ` [${th.workspace}]` : '';
+            lines.push(`${idx + 1}. ${flags ? flags + ' ' : ''}${th.name}${wsStr}${timeStr}`);
+        });
+        lines.push('\n用法：/use 2== 切换到第 2 个对话；/new== 新建空白对话');
+        return lines.join('\n');
+    }
+
+    if (/^\/use\s+.+$/i.test(cmd)) {
+        const arg = cmd.replace(/^\/use/i, '').trim();
+        let target = null;
+
+        if (/^\d+$/.test(arg)) {
+            const idx = parseInt(arg, 10) - 1;
+            const list = Array.isArray(state.lastListedThreads) && state.lastListedThreads.length > 0
+                ? state.lastListedThreads
+                : await fetchFlatThreads(port);
+            if (idx >= 0 && idx < list.length) {
+                target = list[idx];
+            } else {
+                return `❌ 编号 ${arg} 超出范围（当前列表共 ${list.length} 个对话，请先发送 /list== 查看）。`;
+            }
+        } else {
+            const all = await fetchFlatThreads(port);
+            const kw = arg.toLowerCase();
+            target = all.find((th) => th.name.toLowerCase().includes(kw));
+            if (!target) {
+                return `❌ 未找到标题包含「${arg}」的对话，请先发送 /list== 查看列表。`;
+            }
+        }
+
+        const ok = await switchAgentThread(port, target.name, target.workspace === 'Default' ? null : target.workspace, target.threadId);
+        if (!ok) {
+            return `❌ 切换到对话「${target.name}」失败，请确认 Antigravity 窗口未最小化。`;
+        }
+        return `✅ 已切换到对话：${target.name}\n现在可以直接在下面输入你的问题并以 == 结尾发送。`;
+    }
+
+    if (/^\/new$/i.test(cmd)) {
+        const ok = await triggerNewChat(port);
+        if (!ok) {
+            return '❌ 新建对话失败，请确认 Antigravity 已开启远程模式（9333 端口）。';
+        }
+        return '✅ 已在 Antigravity 中新建空白对话！\n现在可以直接在下面输入你的问题并以 == 结尾发送。';
+    }
+
+    return null;
+}
+
+async function askAntigravity(question) {
+    const cmdReply = await handleBridgeCommand(question);
+    if (cmdReply !== null) {
+        console.log(`[${nowStr()}] ✓ 已通过纯代码执行控制指令（0 额度消耗）`);
+        return cmdReply;
+    }
+
+    const port = config.cdpPort;
+    console.log(`[${nowStr()}] -> 正在发送问题给 Antigravity (CDP ${port})...`);
+
+    await snapshotChatState(port);
+    const sent = await sendViaCDP(question, port);
+    if (!sent) {
+        throw new Error(`无法通过 CDP 端口 ${port} 发送消息，请先在 FeatureHub 开启「Antigravity 远程模式」。`);
+    }
+
+    console.log(`[${nowStr()}] -> 等待 Antigravity 思考并生成回答...`);
+    const finished = await waitForAgentResponse(port, config.responseTimeoutMs);
+    if (!finished) {
+        throw new Error('等待 Antigravity 回答超时。');
+    }
+
+    const res = await getFullLatestResponse(port);
+    const replyText = (typeof res === 'string' ? res : res?.text || '').trim();
+    if (!replyText) {
+        throw new Error('未获取到 Antigravity 的回复内容。');
+    }
+    return replyText;
+}
+
+function formatReply(replyText) {
+    return [
+        config.startDivider,
+        replyText,
+        config.endDivider,
+    ].join('\n');
+}
+
+let isBusy = false;
+let lastStatusMsg = '';
+const state = loadState();
+
+function logStatusOnce(msg) {
+    if (msg !== lastStatusMsg) {
+        lastStatusMsg = msg;
+        console.log(`[${nowStr()}] ${msg}`);
+    }
+}
+
+async function pollOnce() {
+    if (isBusy) return;
+
+    try {
+        const res = await readNotionNote();
+        if (!res.found) {
+            if (res.reason === 'notion_not_running') {
+                logStatusOnce('等待 Notion 启动（请在 FeatureHub 打开「Notion 监听模式」）...');
+            } else if (res.reason === 'notion_window_not_found') {
+                logStatusOnce('检测到 Notion 在后台运行但窗口不可见，请打开 Notion 主窗口...');
+            } else if (res.reason === 'no_document_accessibility') {
+                logStatusOnce('检测到 Notion 已打开，但未开启无障碍树，请在 FeatureHub 重新开启「Notion 监听模式」。');
+            } else {
+                logStatusOnce(`等待打开「${config.noteTitle}」页面... (${res.reason || 'unknown'})`);
+            }
+            return;
+        }
+
+        const docName = (res.docName || '').trim();
+        const winName = (res.winName || '').trim();
+        const isTargetPage =
+            docName === config.noteTitle ||
+            docName.includes(config.noteTitle) ||
+            winName.includes(config.noteTitle);
+
+        if (!isTargetPage) {
+            logStatusOnce(`当前打开的是「${docName || winName || '其他页面'}」，静默待机中（仅监听「${config.noteTitle}」）...`);
+            return;
+        }
+
+        logStatusOnce(`正在实时监听 Notion 页面「${config.noteTitle}」（结尾输入 ${config.triggerSuffix} 即可触发提问，0 额度消耗）`);
+
+        const match = extractTriggeredQuestion(res.text);
+        if (!match) return;
+        if (match.segmentHash === state.lastProcessedHash) return;
+
+        isBusy = true;
+        console.log(`\n[${nowStr()}] 检测到新提问！`);
+        console.log(`问题内容: ${match.question}`);
+
+        state.lastProcessedHash = match.segmentHash;
+        saveState(state);
+
+        let formatted;
+        try {
+            const answer = await askAntigravity(match.question);
+            console.log(`[${nowStr()}] ✓ 收到 Antigravity 回答（${answer.length} 字），正在写回 Notion 页面...`);
+            formatted = formatReply(answer);
+        } catch (err) {
+            console.error(`[${nowStr()}] ✗ 调用 Antigravity 失败:`, err.message);
+            formatted = formatReply(`❌ 执行出错：${err.message}`);
+        }
+
+        const writeRes = await appendToNotionNote(formatted);
+        if (writeRes && writeRes.ok) {
+            console.log(`[${nowStr()}] ✓ 已成功写入 Notion「${config.noteTitle}」并加上分割线！继续实时监听...\n`);
+        } else {
+            console.error(`[${nowStr()}] ✗ 写回 Notion 失败:`, writeRes);
+        }
+    } catch (err) {
+        console.error(`[${nowStr()}] 监听异常:`, err.message);
+    } finally {
+        isBusy = false;
+    }
+}
+
+console.log('===================================================');
+console.log('  Notion 笔记 <-> Antigravity 实时监听桥接已启动');
+console.log(`  监听页面: 《${config.noteTitle}》`);
+console.log(`  触发符号: 结尾输入 ${config.triggerSuffix}`);
+console.log(`  轮询间隔: ${config.pollIntervalMs / 1000} 秒（实时云同步，0 额度消耗）`);
+console.log(`  Antigravity CDP 端口: ${config.cdpPort}`);
+console.log('===================================================\n');
+
+pollOnce();
+setInterval(pollOnce, config.pollIntervalMs);

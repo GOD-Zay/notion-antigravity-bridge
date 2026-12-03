@@ -1,0 +1,9 @@
+{
+  "noteTitle": "监听与对话",
+  "triggerSuffix": "==",
+  "pollIntervalMs": 1500,
+  "cdpPort": 9333,
+  "responseTimeoutMs": 450000,
+  "startDivider": "━━━━━━━━━━ 🤖 Antigravity 回答 ━━━━━━━━━━",
+  "endDivider": "━━━━━━━━━━ 🤖 回答结束 ━━━━━━━━━━"
+}
