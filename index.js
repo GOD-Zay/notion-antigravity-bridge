@@ -220,9 +220,12 @@ async function fetchFlatThreads(port) {
     const flat = [];
     for (const ws of workspaces || []) {
         for (const th of ws.threads || []) {
+            const name = (th.name || '').trim();
+            // Skip internal subagent/background sessions that have no title and aren't in the sidebar
+            if (!name || name === 'Untitled Conversation') continue;
             flat.push({
                 workspace: ws.workspace || 'Default',
-                name: th.name || 'Untitled Conversation',
+                name,
                 threadId: th.threadId || null,
                 time: th.time || '',
                 pinned: !!th.pinned,
