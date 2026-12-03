@@ -3,6 +3,12 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const {
+    normalizePageId,
+    findPageIdByTitle,
+    readPageBlocks,
+    appendTextToPage,
+} = require('./notion_api');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const STATE_PATH = path.join(__dirname, 'state.json');
@@ -20,18 +26,27 @@ function writeLogFile(prefix, args) {
 console.log = (...args) => { origLog(...args); writeLogFile('', args); };
 console.error = (...args) => { origErr(...args); writeLogFile('[ERR] ', args); };
 
+// Reuse battle-tested Antigravity CDP controller from antigravity-telegram-suite
+const SUITE_DIR = path.join(__dirname, '..', 'antigravity-telegram-suite');
+const dotenv = require(path.join(SUITE_DIR, 'node_modules', 'dotenv'));
+// Load local .env first (without overriding FeatureHub env params), then suite .env
+dotenv.config({ path: path.join(__dirname, '.env'), override: false });
+dotenv.config({ path: path.join(SUITE_DIR, '.env'), override: false });
+
 const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 if (process.env.NOTE_TITLE) config.noteTitle = process.env.NOTE_TITLE.trim();
 if (process.env.TRIGGER_SUFFIX) config.triggerSuffix = process.env.TRIGGER_SUFFIX;
 if (process.env.POLL_INTERVAL_MS) config.pollIntervalMs = parseInt(process.env.POLL_INTERVAL_MS, 10) || config.pollIntervalMs;
 if (process.env.CDP_PORT) config.cdpPort = parseInt(process.env.CDP_PORT, 10) || config.cdpPort;
 
-// Reuse battle-tested Antigravity CDP controller from antigravity-telegram-suite
-const SUITE_DIR = path.join(__dirname, '..', 'antigravity-telegram-suite');
-require(path.join(SUITE_DIR, 'node_modules', 'dotenv')).config({
-    path: path.join(SUITE_DIR, '.env'),
-    override: false,
-});
+const NOTION_TOKEN = (process.env.NOTION_TOKEN || '').trim();
+const RAW_PAGE_ID = (process.env.NOTION_PAGE_ID || '').trim();
+const FORCE_UIA = (process.env.BRIDGE_MODE || '').toLowerCase() === 'uia';
+const USE_API_MODE = Boolean(NOTION_TOKEN) && !FORCE_UIA;
+if (USE_API_MODE && config.pollIntervalMs < 2000) {
+    config.pollIntervalMs = 2000;
+}
+
 const { loadLocale } = require(path.join(SUITE_DIR, 'src', 'i18n'));
 loadLocale('zh');
 const {
@@ -100,11 +115,47 @@ function runUia(args) {
     });
 }
 
+let resolvedPageId = normalizePageId(RAW_PAGE_ID);
+let resolvedPageTitle = config.noteTitle;
+
+async function ensureApiPageId() {
+    if (resolvedPageId) return resolvedPageId;
+    const found = await findPageIdByTitle(NOTION_TOKEN, config.noteTitle);
+    if (!found) {
+        return '';
+    }
+    resolvedPageId = found.pageId;
+    resolvedPageTitle = found.title || config.noteTitle;
+    console.log(`[${nowStr()}] ✓ 已自动关联 Notion 页面：《${resolvedPageTitle}》(${resolvedPageId})`);
+    return resolvedPageId;
+}
+
 async function readNotionNote() {
+    if (USE_API_MODE) {
+        const pageId = await ensureApiPageId();
+        if (!pageId) {
+            return { found: false, reason: 'api_page_not_found' };
+        }
+        const { text, lastBlockId } = await readPageBlocks(NOTION_TOKEN, pageId);
+        return {
+            found: true,
+            docName: resolvedPageTitle,
+            winName: resolvedPageTitle,
+            text,
+            lastBlockId,
+        };
+    }
     return runUia(['-Action', 'read', '-NoteTitle', config.noteTitle]);
 }
 
 async function appendToNotionNote(text) {
+    if (USE_API_MODE) {
+        const pageId = await ensureApiPageId();
+        if (!pageId) {
+            return { ok: false, reason: 'api_page_not_found' };
+        }
+        return appendTextToPage(NOTION_TOKEN, pageId, text);
+    }
     const tmpFile = path.join(os.tmpdir(), `notion_reply_${Date.now()}.txt`);
     fs.writeFileSync(tmpFile, text, 'utf8');
     try {
@@ -114,11 +165,7 @@ async function appendToNotionNote(text) {
     }
 }
 
-/**
- * Extract the newest user prompt from the Notion page text.
- * Only triggers if the text after the last endDivider (or note title) ends with triggerSuffix ("==").
- */
-function extractTriggeredQuestion(rawText) {
+function extractTriggeredQuestion(rawText, lastBlockId = '') {
     const text = cleanNotionText(rawText);
     const lines = text.split('\n');
     const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() || '';
@@ -141,7 +188,6 @@ function extractTriggeredQuestion(rawText) {
         segment = text.slice(titlePos + config.noteTitle.length);
     }
 
-    // Strip Notion empty-page placeholder hints if present
     const cleanedLines = segment
         .split('\n')
         .filter((line) => {
@@ -159,8 +205,10 @@ function extractTriggeredQuestion(rawText) {
     const question = trimmed.slice(0, -config.triggerSuffix.length).trim();
     if (!question) return null;
 
-    // Include dividerCount in hash so identical commands (e.g. /list== twice) still trigger after a new reply
-    return { question, segmentHash: sha256(`${dividerCount}::${trimmed}`) };
+    const hashSeed = lastBlockId
+        ? `${dividerCount}::${lastBlockId}::${trimmed}`
+        : `${dividerCount}::${trimmed}`;
+    return { question, segmentHash: sha256(hashSeed) };
 }
 
 async function fetchFlatThreads(port) {
@@ -268,7 +316,7 @@ async function askAntigravity(question) {
     await snapshotChatState(port);
     const sent = await sendViaCDP(question, port);
     if (!sent) {
-        throw new Error(`无法通过 CDP 端口 ${port} 发送消息，请先在 FeatureHub 开启「Antigravity 远程模式」。`);
+        throw new Error(`无法通过 CDP 端口 ${port} 发送消息，请确认 Antigravity 已开启远程调试端口 9333。`);
     }
 
     console.log(`[${nowStr()}] -> 等待 Antigravity 思考并生成回答...`);
@@ -310,33 +358,38 @@ async function pollOnce() {
     try {
         const res = await readNotionNote();
         if (!res.found) {
-            if (res.reason === 'notion_not_running') {
-                logStatusOnce('等待 Notion 启动（请在 FeatureHub 打开「Notion 监听模式」）...');
+            if (res.reason === 'api_page_not_found') {
+                logStatusOnce(`未找到已授权的 Notion 页面「${config.noteTitle}」，请在 Notion 页面右上角「...」->「连接 (Connections)」中授权你的 Integration！`);
+            } else if (res.reason === 'notion_not_running') {
+                logStatusOnce('当前为 UIA 窗口模式：等待 Notion 启动（或点卡片齿轮 ⚙ 填入 NOTION_TOKEN 升级为官方 API 纯后台模式）...');
             } else if (res.reason === 'notion_window_not_found') {
-                logStatusOnce('检测到 Notion 在后台运行但窗口不可见，请打开 Notion 主窗口...');
+                logStatusOnce('检测到 Notion 在后台运行但窗口不可见，请打开 Notion 主窗口（或填入 NOTION_TOKEN 使用纯后台 API 模式）...');
             } else if (res.reason === 'no_document_accessibility') {
-                logStatusOnce('检测到 Notion 已打开，但未开启无障碍树，请在 FeatureHub 重新开启「Notion 监听模式」。');
+                logStatusOnce('检测到 Notion 已打开，但未开启无障碍树，请在 FeatureHub 开启「Notion 监听模式」（或填入 NOTION_TOKEN 使用纯后台 API 模式）。');
             } else {
                 logStatusOnce(`等待打开「${config.noteTitle}」页面... (${res.reason || 'unknown'})`);
             }
             return;
         }
 
-        const docName = (res.docName || '').trim();
-        const winName = (res.winName || '').trim();
-        const isTargetPage =
-            docName === config.noteTitle ||
-            docName.includes(config.noteTitle) ||
-            winName.includes(config.noteTitle);
+        if (!USE_API_MODE) {
+            const docName = (res.docName || '').trim();
+            const winName = (res.winName || '').trim();
+            const isTargetPage =
+                docName === config.noteTitle ||
+                docName.includes(config.noteTitle) ||
+                winName.includes(config.noteTitle);
 
-        if (!isTargetPage) {
-            logStatusOnce(`当前打开的是「${docName || winName || '其他页面'}」，静默待机中（仅监听「${config.noteTitle}」）...`);
-            return;
+            if (!isTargetPage) {
+                logStatusOnce(`当前打开的是「${docName || winName || '其他页面'}」，静默待机中（仅监听「${config.noteTitle}」）...`);
+                return;
+            }
         }
 
-        logStatusOnce(`正在实时监听 Notion 页面「${config.noteTitle}」（结尾输入 ${config.triggerSuffix} 即可触发提问，0 额度消耗）`);
+        const modeLabel = USE_API_MODE ? '官方 API 纯后台' : '桌面 UIA';
+        logStatusOnce(`正在通过【${modeLabel}】实时监听 Notion 页面「${res.docName || config.noteTitle}」（结尾输入 ${config.triggerSuffix} 即可触发提问，0 额度消耗）`);
 
-        const match = extractTriggeredQuestion(res.text);
+        const match = extractTriggeredQuestion(res.text, res.lastBlockId || '');
         if (!match) return;
         if (match.segmentHash === state.lastProcessedHash) return;
 
@@ -359,7 +412,7 @@ async function pollOnce() {
 
         const writeRes = await appendToNotionNote(formatted);
         if (writeRes && writeRes.ok) {
-            console.log(`[${nowStr()}] ✓ 已成功写入 Notion「${config.noteTitle}」并加上分割线！继续实时监听...\n`);
+            console.log(`[${nowStr()}] ✓ 已成功写入 Notion「${res.docName || config.noteTitle}」并加上分割线！继续纯后台监听...\n`);
         } else {
             console.error(`[${nowStr()}] ✗ 写回 Notion 失败:`, writeRes);
         }
@@ -372,9 +425,10 @@ async function pollOnce() {
 
 console.log('===================================================');
 console.log('  Notion 笔记 <-> Antigravity 实时监听桥接已启动');
+console.log(`  运行模式: ${USE_API_MODE ? 'Notion 官方 API 纯后台模式（免开窗口、不抢焦点）' : '本地桌面 UIA 模式（填入 NOTION_TOKEN 可切换为纯后台 API）'}`);
 console.log(`  监听页面: 《${config.noteTitle}》`);
 console.log(`  触发符号: 结尾输入 ${config.triggerSuffix}`);
-console.log(`  轮询间隔: ${config.pollIntervalMs / 1000} 秒（实时云同步，0 额度消耗）`);
+console.log(`  轮询间隔: ${config.pollIntervalMs / 1000} 秒（0 AI 额度消耗）`);
 console.log(`  Antigravity CDP 端口: ${config.cdpPort}`);
 console.log('===================================================\n');
 
