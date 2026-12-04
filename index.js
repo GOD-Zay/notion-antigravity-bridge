@@ -142,7 +142,12 @@ async function readNotionNote() {
         if (!pageId) {
             return { found: false, reason: 'api_page_not_found' };
         }
-        const { text, lastBlockId } = await readPageBlocks(NOTION_TOKEN, pageId);
+        const { text, lastBlockId } = await readPageBlocks(NOTION_TOKEN, pageId).catch((err) => {
+            if (err && err.status === 404 && !RAW_PAGE_ID) {
+                resolvedPageId = '';
+            }
+            throw err;
+        });
         return {
             found: true,
             docName: resolvedPageTitle,
